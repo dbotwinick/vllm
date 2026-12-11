@@ -482,6 +482,14 @@ to this budget. Check the startup logs for actual expert-tier allocation and
 KV capacity. `--max-num-seqs 16` permits up to 16 scheduled sequences; it does
 not reserve enough KV memory for 16 simultaneous requests at the maximum length.
 
+### Mistral Large 4
+
+Mistral Large 4 exposes its locally owned routed layers to EPLB, excluding the
+dense prefix and pipeline placeholders. On supported CUDA systems, these layers
+can use the expert tiers and LFRU placement policy described above with
+`--cpu-offload-per-expert`, `--enable-expert-parallel`, and `--enable-eplb`.
+Choose the expert offload budget for the Mistral checkpoint and available memory.
+
 ### Example Command
 
 Single node deployment with EPLB enabled:
