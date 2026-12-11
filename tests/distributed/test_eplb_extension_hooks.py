@@ -35,6 +35,7 @@ from vllm.distributed.eplb.eplb_state import (
     EplbStats,
     compute_logical_maps,
 )
+from vllm.distributed.eplb.eplb_state_file import read_expert_loads
 from vllm.distributed.eplb.eplb_utils import CpuGpuEvent
 from vllm.distributed.eplb.policy import DefaultEplbPolicy
 from vllm.distributed.eplb.policy_process import (
@@ -213,6 +214,13 @@ class _ExpertModel(torch.nn.Module):
         )
         self.expert_weights = [[self.weight]]
         self.num_moe_layers = 1
+        self.num_physical_experts = 4
+        self.num_logical_experts = 4
+        self.num_expert_groups = 1
+        layer = torch.nn.Module()
+        layer.register_parameter("weight", self.weight)
+        layer.layer_name = "model.layers.0.mlp.experts"
+        self.moe_layers = torch.nn.ModuleList([layer])
 
 
 class _ModelState(EplbModelState):
@@ -274,6 +282,46 @@ def _make_model_state(cpu_group, mapping):
 @pytest.fixture
 def model_state(cpu_group):
     return _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
+
+
+def test_async_state_file_is_saved_by_the_worker(cpu_group, tmp_path):
+    """Scheduling a rebalance must not read device counts or write the file."""
+    state = _State()
+    state.is_async = True
+    path = tmp_path / "expert-loads.json"
+    state.parallel_config.eplb_config.state_path = str(path)
+    model = _make_model_state(cpu_group, torch.arange(4).reshape(1, 4))
+    state.model_states["test"] = model
+    state.expert_load_window_size = model.expert_load_window.shape[0]
+    model.expert_load_window[0] = torch.tensor([[5, 1, 0, 2]])
+    state.rearrange()
+    assert not path.exists()
+
+    errors = []
+
+    def transfer():
+        try:
+            _transfer_cycle(state, None, False)
+        except Exception as error:
+            errors.append(error)
+
+    worker = threading.Thread(target=transfer, daemon=True)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        while worker.is_alive():
+            if model.pending_result is not None:
+                model._move_to_workspace(0)
+            assert time.monotonic() < deadline
+            worker.join(timeout=0.001)
+        assert not errors, errors
+        assert read_expert_loads(str(path)) == {
+            "model.layers.0.mlp.experts": [5, 1, 0, 2]
+        }
+        assert not model.rebalanced
+    finally:
+        state.async_worker_stop.set()
+        worker.join(timeout=5)
 
 
 @pytest.mark.parametrize("use_async", [False, True])

@@ -288,6 +288,17 @@ class EPLBConfig:
     while it carries more than this times that expert's load, so experts of
     near-equal load do not move back and forth."""
 
+    @model_validator(mode="after")
+    def _validate_saved_placement(self) -> Self:
+        if self.state_path is not None and not self.rebalance:
+            raise ValueError("EPLB state_path requires rebalance=True.")
+        if self.state_path is not None and self.initial_placement is not None:
+            raise ValueError(
+                "EPLB state_path restores placement from saved loads; it cannot "
+                "be combined with initial_placement."
+            )
+        return self
+
     def compile_factors(self) -> CompileFactors:
         # Where the loads are kept, when experts change tiers and how far a
         # rearrangement moves experts do not change the graph.

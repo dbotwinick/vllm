@@ -156,6 +156,23 @@ def _transfer_cycle(
                 new_physical_to_logical_map = run_rebalance_experts(
                     model_state, state, physical_to_logical_map_cpu, stream
                 )
+                if (
+                    ep_rank == 0
+                    and not is_profile
+                    and state.parallel_config.eplb_config.state_path is not None
+                    and state.ft_reset_epoch == reset_epoch
+                    and not state.async_worker_stop.is_set()
+                ):
+                    assert model_state.eplb_stats is not None
+                    # The planner already copied this snapshot to CPU.
+                    state._save_expert_load(
+                        [
+                            (
+                                model_state,
+                                model_state.eplb_stats.global_expert_load_window,
+                            )
+                        ]
+                    )
             except EplbPolicyProcessError as exc:
                 policy_error = exc
 

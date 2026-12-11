@@ -3210,6 +3210,22 @@ def test_draft_without_draft_eplb_count_drops_initial_placement(
     assert target_parallel_config.eplb_config.initial_placement == plan
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "error"),
+    [
+        ({"rebalance": False, "state_path": "loads.json"}, "rebalance=True"),
+        (
+            {"initial_placement": "plan.npz", "state_path": "loads.json"},
+            "initial_placement",
+        ),
+    ],
+)
+def test_eplb_rejects_conflicting_saved_placement_controls(kwargs, error):
+    """Reject load restoration that would override a fixed placement."""
+    with pytest.raises(ValueError, match=error):
+        EPLBConfig(**kwargs)
+
+
 def test_initial_placement_rejects_other_placement_strategy(
     monkeypatch: pytest.MonkeyPatch,
 ):

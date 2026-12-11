@@ -28,7 +28,7 @@ physical experts.
 import threading
 import time
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -883,14 +883,14 @@ class EplbState:
         for model_state in self.model_states.values():
             model_state.has_saved_load = False
 
-    def _save_expert_load(self, global_expert_load_windows: list[torch.Tensor]) -> None:
+    def _save_expert_load(
+        self, model_loads: Iterable[tuple[EplbModelState, torch.Tensor]]
+    ) -> None:
         """Write the loads a rearrangement uses to `EPLBConfig.state_path`."""
         path = self.parallel_config.eplb_config.state_path
         assert path is not None
         layers: dict[str, list[int]] = {}
-        for model_state, window in zip(
-            self.model_states.values(), global_expert_load_windows
-        ):
+        for model_state, window in model_loads:
             with gpu_sync_allowed():
                 loads = window.cpu().tolist()
             for layer, layer_loads in zip(model_state.model.moe_layers, loads):
@@ -1295,8 +1295,11 @@ class EplbState:
             and is_main_rank
             and not is_profile
             and not use_last_expert_load
+            and sync
         ):
-            self._save_expert_load(global_expert_load_windows)
+            self._save_expert_load(
+                zip(self.model_states.values(), global_expert_load_windows)
+            )
 
         # TODO(bowen): Treat differently for prefill and decode nodes
         if rank_mapping is not None and len(rank_mapping) == ep_group.size():
