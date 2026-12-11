@@ -282,6 +282,23 @@ class EPLBConfig:
     into the same file. A missing or unreadable file starts from the identity
     placement."""
 
+    tier_policy: Literal["load", "lfru"] = "load"
+    """Expert tier admission signal: windowed token load, or frequency and
+    recency of expert use. LFRU currently supports CUDA on one rank without
+    redundant experts, and records all real forwards."""
+
+    tier_frequency_half_life: float = Field(default=256, gt=0)
+    """Real forwards after which an LFRU observation has half its weight."""
+
+    tier_recency_scale: float = Field(default=128, gt=0)
+    """Forwards of inactivity that halve an LFRU score in addition to aging."""
+
+    tier_max_migration_bytes: int = Field(default=256 * 2**20, gt=0)
+    """With LFRU, maximum expert payload moved across all layers of a model
+    per rearrangement. Includes both directions and all packed weights/scales;
+    excludes intermediate buffer traffic. The per-layer slot bound also applies.
+    Startup restoration from saved loads is exempt."""
+
     tier_hysteresis: float = Field(default=1.1, ge=1.0)
     """With expert slots in tiers (`TieredExpertWeight`), an expert in a slow
     slot takes the fast slot of a rank's least-loaded fast expert only
@@ -289,9 +306,11 @@ class EPLBConfig:
     near-equal load do not move back and forth."""
 
     @model_validator(mode="after")
-    def _validate_saved_placement(self) -> Self:
-        if self.state_path is not None and not self.rebalance:
-            raise ValueError("EPLB state_path requires rebalance=True.")
+    def _validate_tier_placement(self) -> Self:
+        if not self.rebalance and (
+            self.state_path is not None or self.tier_policy == "lfru"
+        ):
+            raise ValueError("EPLB state_path and LFRU require rebalance=True.")
         if self.state_path is not None and self.initial_placement is not None:
             raise ValueError(
                 "EPLB state_path restores placement from saved loads; it cannot "
@@ -304,7 +323,15 @@ class EPLBConfig:
         # rearrangement moves experts do not change the graph.
         return get_compile_factors(
             self,
-            ignored_factors={"state_path", "tier_hysteresis", "max_moves_per_rank"},
+            ignored_factors={
+                "state_path",
+                "tier_hysteresis",
+                "max_moves_per_rank",
+                "tier_policy",
+                "tier_frequency_half_life",
+                "tier_recency_scale",
+                "tier_max_migration_bytes",
+            },
         )
 
     @property

@@ -3226,6 +3226,11 @@ def test_eplb_rejects_conflicting_saved_placement_controls(kwargs, error):
         EPLBConfig(**kwargs)
 
 
+def test_eplb_lfru_requires_rebalancing():
+    with pytest.raises(ValueError, match="rebalance=True"):
+        EPLBConfig(rebalance=False, tier_policy="lfru")
+
+
 def test_initial_placement_rejects_other_placement_strategy(
     monkeypatch: pytest.MonkeyPatch,
 ):
