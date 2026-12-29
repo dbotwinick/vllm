@@ -261,6 +261,11 @@ def _get_wsl_kernel_version() -> tuple[int, ...] | None:
 
 class CudaPlatformBase(Platform):
     @classmethod
+    def supports_lfru_tiers(cls) -> bool:
+        """Whether this backend can record logical expert histories on device."""
+        return True
+
+    @classmethod
     def supports_expert_slot_tiers(cls) -> bool:
         return True
 

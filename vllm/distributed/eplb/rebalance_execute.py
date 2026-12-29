@@ -385,19 +385,32 @@ def move_to_buffer(
 
     eligible_local_buffer_mask = np.logical_and(~is_unchanged, is_received_locally)
 
+    # A compact buffer is valid only for local permutations. Stage in
+    # ascending destination order, the same order used during copy-back.
+    capacity = expert_weights_buffers[0].shape[0]
+    compact = capacity < num_local_experts
+    if compact and (
+        old_indices.size != num_local_experts
+        or not is_received_locally.all()
+        or eligible_local_buffer_mask.sum() > capacity
+    ):
+        raise ValueError("Placement exceeds the single-rank tier transfer buffer")
+
     # 1. Local moves into tmp buffers
     if bool(eligible_local_buffer_mask.any()) and send_count > 0:
         dest_indices = np.nonzero(eligible_local_buffer_mask)[0].tolist()
         expert_to_src_map = dict(
             zip(send_expert_ids[:send_count], send_src_rows[:send_count])
         )
-        for dst in dest_indices:
+        for index, dst in enumerate(dest_indices):
             expert = new_local_expert_ids[dst]
             src_local = expert_to_src_map.get(expert, -1)
             if src_local != -1:
                 with device_stream(stream):
                     for w, b in zip(expert_weights, expert_weights_buffers):
-                        b[dst].copy_(w[src_local], non_blocking=True)
+                        b[index if compact else dst].copy_(
+                            w[src_local], non_blocking=True
+                        )
     transfer_metadata = TransferMetadata(
         is_unchanged=is_unchanged,
         is_received_locally=is_received_locally,
@@ -406,6 +419,9 @@ def move_to_buffer(
         recv_expert_ids=recv_expert_ids,
         recv_dst_rows=recv_dst_rows,
     )
+
+    if compact:
+        return transfer_metadata
 
     # Migration batching is disabled by default and must be explicitly enabled.
     if enable_migration_batching:
@@ -566,6 +582,8 @@ def move_from_buffer(
         src_rows = np.concatenate([src_rows, prim_dsts_sorted[pos[valid]]])
 
     if dst_rows.size:
+        if expert_weights_buffers[0].shape[0] < num_local_experts:
+            src_rows = np.arange(dst_rows.size)
         copy_rows(
             expert_weights,
             dst_rows.tolist(),
@@ -777,7 +795,9 @@ def rearrange_expert_weights_inplace(
                 torch.distributed.barrier(group=ep_group)
                 all_gather(
                     dummy_recv_buffer,
-                    weight if isinstance(weight, torch.Tensor) else buffer,
+                    weight[: buffer.shape[0]]
+                    if isinstance(weight, torch.Tensor)
+                    else buffer,
                     group=ep_group,
                 )
         return

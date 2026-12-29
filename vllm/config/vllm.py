@@ -3695,7 +3695,17 @@ class VllmConfig:
         )
 
         pc = self.parallel_config
-        if selects_expert_tiers(self.offload_config):
+        tiered = selects_expert_tiers(self.offload_config)
+        if pc.eplb_config.tier_policy == "lfru" and (
+            not tiered
+            or not current_platform.supports_lfru_tiers()
+            or pc.world_size * pc.data_parallel_size != 1
+            or pc.eplb_config.num_redundant_experts not in (None, 0)
+        ):
+            raise ValueError(
+                "LFRU requires supported expert tiers on one rank without replicas."
+            )
+        if tiered:
             if not pc.enable_eplb:
                 raise ValueError(
                     "--cpu-offload-per-expert places experts with EPLB: add "

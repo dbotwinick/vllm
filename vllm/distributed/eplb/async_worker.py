@@ -81,17 +81,14 @@ def run_rebalance_experts(
             eplb_stats.prefill_expert_load_window = (
                 eplb_stats.prefill_expert_load_window.cpu()
             )
-    # Compute new expert mappings for the model
-    policy = eplb_state.policy_process or eplb_state.policy
-    new_physical_to_logical_map = policy.rebalance_experts(
+        scores = model_state.tier_scores
+        tier_scores = scores.cpu() if scores is not None else None
+    new_physical_to_logical_map = eplb_state.plan_placement(
+        model_state,
         eplb_stats,
         physical_to_logical_map_cpu,
-    )
-    new_physical_to_logical_map = eplb_state.order_tiers(
-        model_state,
-        new_physical_to_logical_map,
-        eplb_stats.global_expert_load_window,
-        eplb_stats.num_gpus,
+        eplb_state.policy_process or eplb_state.policy,
+        tier_scores,
     )
     assert new_physical_to_logical_map.device == torch.device("cpu")
 
@@ -179,6 +176,7 @@ def _transfer_cycle(
             and new_physical_to_logical_map is not None
             and state.ft_reset_epoch == reset_epoch
             and not state.async_worker_stop.is_set()
+            and eplb_cpu_group.size() > 1
             and state.parallel_config.eplb_config.migration_batching_enabled
         ):
             assert physical_to_logical_map_cpu is not None
@@ -249,6 +247,19 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
+            if (
+                model_state.fast_slots is not None
+                and eplb_cpu_group.size() == 1
+                and not is_profile
+                and layer_idx < num_layers - 1
+                and torch.equal(
+                    physical_to_logical_map_cpu[layer_idx],
+                    new_physical_to_logical_map[layer_idx],
+                )
+            ):
+                # The final layer still acknowledges completion of the cycle.
+                layer_idx += 1
+                continue
             transfer_metadata = transfer_layer(
                 old_layer_indices=physical_to_logical_map_cpu[layer_idx],
                 new_layer_indices=new_physical_to_logical_map[layer_idx],
@@ -260,7 +271,8 @@ def _transfer_cycle(
                 stream=stream,
                 layer_idx=layer_idx,
                 enable_migration_batching=(
-                    state.parallel_config.eplb_config.migration_batching_enabled
+                    eplb_cpu_group.size() > 1
+                    and state.parallel_config.eplb_config.migration_batching_enabled
                 ),
                 migration_batches=(
                     # This is only the current layer's schedule; it does not

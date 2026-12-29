@@ -22,6 +22,7 @@ from vllm.distributed.eplb.expert_weights import (
     order_slots_by_tier,
 )
 from vllm.distributed.eplb.rebalance_execute import move_from_buffer, move_to_buffer
+from vllm.distributed.eplb.tier_lfru import TierLfruHistory
 
 from .eplb_single_rank import (
     FakeMoEModel,
@@ -207,3 +208,125 @@ def test_registering_communicators_refuse_tiered_weights(backend):
     group = SimpleNamespace(cpu_group=None, device_group=None)
     with pytest.raises(ValueError, match="tiered"):
         create_eplb_communicator(group, backend, [[w]], [torch.zeros(3, 3)])
+
+
+@pytest.mark.parametrize("budget", [0, 15, 16, 31, 32, 47, 48, 1000])
+def test_tier_migration_byte_budget_spans_layers_and_preserves_experts(budget):
+    previous = np.tile(np.arange(4), (2, 1))
+    scores = np.array([[1.0, 2.0, 11.0, 12.0], [1.0, 2.0, 31.0, 32.0]])
+    row_bytes = [8, 16]
+    out = order_slots_by_tier(
+        previous,
+        scores,
+        [2, 2],
+        1,
+        1.1,
+        max_changed_per_rank=2,
+        row_bytes=row_bytes,
+        max_migration_bytes=budget,
+    )
+    changed = (out != previous).sum(axis=1)
+    assert int(changed @ np.array(row_bytes)) <= budget
+    assert max(changed) <= 2
+    np.testing.assert_array_equal(np.sort(out, axis=1), previous)
+    if budget >= 32:
+        assert 3 in out[1, :2]  # Better gain per copied byte wins across layers.
+    if budget >= 48:
+        assert 3 in out[0, :2]
+    if budget < 16:
+        np.testing.assert_array_equal(out, previous)
+
+
+@pytest.mark.parametrize("batching", [False, True])
+@pytest.mark.parametrize("capacity", [2, 6])
+def test_local_tier_swap_limit_and_copy_back(batching, capacity):
+    previous = np.arange(6)
+    scores = np.array([[1, 2, 3, 40, 50, 60]])
+    new = order_slots_by_tier(
+        previous[None, :],
+        scores,
+        [3],
+        1,
+        1.1,
+        max_changed_per_rank=2,
+        row_bytes=[16],
+        max_migration_bytes=256,
+    )[0]
+    np.testing.assert_array_equal(new, [5, 1, 2, 3, 4, 0])
+    weights = [_tiered(torch.arange(12).reshape(6, 2), 3)]
+    buffers = [new_expert_buffer(weights[0], capacity)]
+    assert buffers[0].shape[0] == capacity
+    mailbox = _Mailbox()
+    metadata = move_to_buffer(
+        6,
+        previous,
+        new,
+        weights,
+        buffers,
+        None,
+        0,
+        mailbox.rank(0),
+        enable_migration_batching=batching,
+    )
+    move_from_buffer(weights, buffers, metadata, new, 0)
+    torch.testing.assert_close(
+        torch.stack([weights[0][i] for i in range(6)]),
+        torch.arange(12).reshape(6, 2)[new],
+    )
+
+
+def test_lfru_history_follows_logical_experts_across_placement_changes():
+    history = TierLfruHistory(2, 5, torch.device("cuda"), 1, 4)
+    frequency = torch.zeros(2, 5)
+    last_seen = torch.zeros(2, 5, dtype=torch.int64)
+    for step in range(1, 17):
+        placement = torch.tensor(
+            [[(i + step) % 5 for i in range(5)], [(4 - i + step) % 5 for i in range(5)]]
+        )
+        logical_counts = torch.tensor(
+            [[1, 0, step % 2, 0, 65536], [0, 9, 0, step % 3, 0]]
+        )
+        physical_counts = logical_counts.gather(1, placement)
+        history.observe(physical_counts.cuda(), placement.cuda())
+        used = logical_counts > 0
+        frequency = frequency * 0.5 + used
+        last_seen = torch.where(used, step, last_seen)
+        torch.testing.assert_close(history.frequency.cpu(), frequency, rtol=0, atol=0)
+        torch.testing.assert_close(history.last_seen.cpu(), last_seen, rtol=0, atol=0)
+        expected = frequency / (1 + (step - last_seen).float() / 4)
+        torch.testing.assert_close(history.scores().cpu(), expected, rtol=0, atol=0)
+
+
+def test_lfru_resists_a_one_off_scan_then_adapts_to_a_sustained_shift():
+    history = TierLfruHistory(1, 4, torch.device("cuda"), 8, 4)
+    placement = torch.arange(4, device="cuda")[None]
+    hot = torch.tensor([[1, 1, 0, 0]], device="cuda")
+    for _ in range(16):
+        history.observe(hot, placement)
+    history.observe(torch.tensor([[0, 0, 65536, 65536]], device="cuda"), placement)
+    snapshot = history.scores()
+    assert snapshot[0, 0] > snapshot[0, 2]
+    for _ in range(16):
+        history.observe(torch.tensor([[0, 0, 1, 1]], device="cuda"), placement)
+    scores = history.scores()
+    assert scores[0, 2] > scores[0, 0]
+    assert snapshot[0, 0] > snapshot[0, 2]  # Snapshot must not track live history.
+
+
+def test_lfru_counts_fast_accesses_before_moves_and_excludes_warmup():
+    history = TierLfruHistory(1, 5, torch.device("cuda"), 8, 4, [2])
+    counts = torch.tensor([[3, 7, 0, 2, 9]], dtype=torch.int32, device="cuda")
+    placement = torch.arange(5, device="cuda")[None]
+    history.warmup(counts, placement)
+    assert history.step == 0
+    assert torch.count_nonzero(history.access_counts).item() == 0
+    assert torch.count_nonzero(history.frequency).item() == 0
+    history.observe(counts, placement)
+    torch.testing.assert_close(
+        history.access_counts.cpu(), torch.tensor([[10, 21, 2, 4]]), rtol=0, atol=0
+    )
+    placement = torch.tensor([[4, 1, 2, 3, 0]], device="cuda")
+    history.observe(counts.gather(1, placement), placement)
+    torch.testing.assert_close(
+        history.access_counts.cpu(), torch.tensor([[26, 42, 4, 8]]), rtol=0, atol=0
+    )

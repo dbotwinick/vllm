@@ -1403,6 +1403,11 @@ class Platform:
         return cls._enum in (PlatformEnum.CUDA, PlatformEnum.ROCM, PlatformEnum.XPU)
 
     @classmethod
+    def supports_lfru_tiers(cls) -> bool:
+        """Whether this backend can record logical expert histories on device."""
+        return False
+
+    @classmethod
     def supports_expert_slot_tiers(cls) -> bool:
         """Whether `--cpu-offload-per-expert` keeps routed expert slots in
         tiers on this platform (`get_expert_slot_tiers`)."""

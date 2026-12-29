@@ -298,6 +298,9 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"torch_xccl"` (XPU), `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto). Async EPLB refuses the device P2P backends (`"torch_nccl"`, `"pynccl"`, `"torch_xccl"`); on XPU, auto selects `"torch_gloo"` with `use_async` and `"torch_xccl"` without | `null` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
+| `tier_policy` | Use token load (`load`) or decayed frequency and recency (`lfru`) for memory placement | `load` |
+| `max_moves_per_rank` | Maximum changed slots per layer under LFRU, counting both sides of each swap | `2` |
+| `tier_max_migration_bytes` | Maximum LFRU payload in both directions across all layers per rearrangement | `268435456` |
 | `tier_hysteresis` | With expert slots in tiers (for example `--cpu-offload-per-expert`), a rearrangement moves an expert from a slow slot into a rank's least-loaded fast slot only while it carries more than this times that expert's load | `1.1` |
 | `state_path` | JSON file of the expert loads per MoE layer. At start the experts are placed by the loads found in it (one blocking rearrangement before the memory profile); each rearrangement writes the loads of the window it used. A missing or unreadable file starts from the identity placement | `null` |
 
@@ -426,6 +429,33 @@ To use target-only placement with DSpark, set `draft_enable_eplb` to
 vllm serve <native-FP4-MoE-model> \
   --enable-expert-parallel --enable-eplb \
   --cpu-offload-per-expert --cpu-offload-gb 60
+```
+
+#### Frequency and recency on one CUDA GPU
+
+Use `tier_policy="lfru"` with the default rank policy, one rank, no redundant
+experts and no saved state. History starts empty and follows logical experts.
+Each real forward counts a selected expert once, regardless of token count.
+Frequency decays with `tier_frequency_half_life` (256 forwards). The score
+divides that frequency by `1 + inactive_forwards / tier_recency_scale`
+(default scale 128). With `log_balancedness`, EPLB reports cumulative fast
+routes, distinct expert accesses and migrated payload bytes.
+
+Swaps compete by score gain per byte. Both promoted and demoted rows,
+including scales, count toward the payload limit. Temporary traffic through
+the transfer buffer is extra. Migration batching cannot raise either limit.
+
+For example, on a GB300 DGX Station, this requests one swap per layer
+at most, with a four-step rebalance interval and target-only EPLB.
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --max-model-len 131072 --max-num-seqs 16 --max-num-batched-tokens 16384 \
+  --kv-cache-memory-bytes 4294967296 \
+  --cpu-offload-gb 60 --cpu-offload-per-expert \
+  --enable-expert-parallel --enable-eplb \
+  --eplb-config '{"tier_policy":"lfru","communicator":"torch_gloo","window_size":16,"step_interval":4,"max_moves_per_rank":2}' \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_enable_eplb":false,"enable_adaptive_verification":true}'
 ```
 
 ```bash

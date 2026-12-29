@@ -30,6 +30,7 @@ import time
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch.distributed import ProcessGroup, all_reduce
@@ -68,6 +69,9 @@ from .rebalance_execute import (
     move_from_buffer,
     rearrange_expert_weights_inplace,
 )
+
+if TYPE_CHECKING:
+    from .tier_lfru import TierLfruHistory
 
 logger = init_logger(__name__)
 
@@ -306,6 +310,19 @@ class EplbModelState:
     """`last_expert_load` holds loads read from `EPLBConfig.state_path` that
     `restore_saved_placement` has not placed the experts by yet."""
 
+    tier_history: "TierLfruHistory | None" = None
+    """GPU history indexed by logical expert identity for LFRU tier admission."""
+    tier_scores: torch.Tensor | None = None
+    """Score snapshot for the current rearrangement, independent of live history."""
+    tier_row_bytes: list[int] | None = None
+    """Payload bytes per expert, including all moved weights and scales."""
+    tier_migrated_bytes: int = 0
+    """Payload bytes committed to tiered slots, excluding intermediate copies."""
+
+    def record_tier_migration(self, layer: int, changed_slots: int) -> None:
+        if self.tier_row_bytes is not None:
+            self.tier_migrated_bytes += changed_slots * self.tier_row_bytes[layer]
+
     def _commit_eplb_maps_for_layer(
         self,
         new_physical_to_logical_map: torch.Tensor,
@@ -398,6 +415,10 @@ class EplbModelState:
             result.new_physical_to_logical_map,
             result.layer_idx,
         )
+        if self.tier_row_bytes is not None:
+            self.record_tier_migration(
+                result.layer_idx, int((~result.transfer_metadata.is_unchanged).sum())
+            )
         self.num_committed_layers = result.layer_idx + 1
 
         if result.layer_idx == self.model.num_moe_layers - 1:
@@ -726,6 +747,14 @@ class EplbState:
         )
         self._propagate_shared_tensors(model, num_unpadded_tokens_tensors)
 
+        fast_slots = [fast_slot_count(ws) for ws in model.expert_weights]
+        tiered = any(f is not None for f in fast_slots)
+        lfru = tiered and eplb_config.tier_policy == "lfru"
+        if lfru and (
+            get_ep_group().world_size != 1
+            or model.num_physical_experts != model.num_logical_experts
+        ):
+            raise ValueError("LFRU requires one rank without redundant experts.")
         communicator: EplbCommunicator | None = None
         expert_buffer: list[torch.Tensor] | None = []
         if eplb_config.rebalance:
@@ -736,7 +765,12 @@ class EplbState:
             expert_buffer = (
                 None
                 if backend == "symm_mem"
-                else [new_expert_buffer(w) for w in model.expert_weights[0]]
+                else [
+                    new_expert_buffer(
+                        w, eplb_config.max_moves_per_rank if lfru else None
+                    )
+                    for w in model.expert_weights[0]
+                ]
             )
             communicator = self.create_model_communicator(
                 group_coordinator=get_eplb_group(),
@@ -773,9 +807,27 @@ class EplbState:
             communicator=communicator,
             num_unpadded_tokens_tensors=num_unpadded_tokens_tensors,
         )
-        fast_slots = [fast_slot_count(ws) for ws in model.expert_weights]
-        if any(f is not None for f in fast_slots):
+        if tiered:
             model_state.fast_slots = fast_slots
+        if lfru:
+            from .tier_lfru import TierLfruHistory
+
+            model_state.tier_row_bytes = [
+                sum(w.shape[1] * w.element_size() for w in weights)
+                for weights in model.expert_weights
+            ]
+            model_state.tier_history = TierLfruHistory(
+                model.num_moe_layers,
+                model.num_logical_experts,
+                self.device,
+                eplb_config.tier_frequency_half_life,
+                eplb_config.tier_recency_scale,
+                [
+                    f if f is not None else model.num_physical_experts
+                    for f in fast_slots
+                ],
+            )
+            model_state.tier_history.warmup(expert_load_pass, physical_to_logical_map)
         self.model_states[hash_config_cached(model_config)] = model_state
         if self.parallel_config.eplb_config.state_path is not None:
             self._read_saved_load(model_state)
@@ -814,23 +866,39 @@ class EplbState:
             path,
         )
 
-    def order_tiers(
+    def plan_placement(
         self,
         model_state: EplbModelState,
-        physical_to_logical_map: torch.Tensor,
-        load: torch.Tensor,
-        num_ranks: int,
+        stats: EplbStats,
+        previous: torch.Tensor,
+        policy: AbstractEplbPolicy | EplbPolicyProcess,
+        tier_scores: torch.Tensor | None,
     ) -> torch.Tensor:
-        """The policy's placement with each rank's most-loaded experts in its
-        fast slots, for layers whose slots are in tiers (CPU tensors)."""
-        if model_state.fast_slots is None:
-            return physical_to_logical_map
+        """Apply tier swaps to an existing single-rank map or the rank policy output."""
+        config = self.parallel_config.eplb_config
+        if tier_scores is None:
+            placement = policy.rebalance_experts(stats, previous)
+            if model_state.fast_slots is None:
+                return placement
+            scores = stats.global_expert_load_window
+        else:
+            # Keep all logical identities in place until swaps are budgeted.
+            placement = previous
+            scores = tier_scores
+            assert model_state.fast_slots is not None
         ordered = order_slots_by_tier(
-            physical_to_logical_map.numpy(),
-            load.float().numpy(),
+            placement.numpy(),
+            scores.float().numpy(),
             model_state.fast_slots,
-            num_ranks,
-            self.parallel_config.eplb_config.tier_hysteresis,
+            stats.num_gpus,
+            config.tier_hysteresis,
+            max_changed_per_rank=config.max_moves_per_rank
+            if tier_scores is not None
+            else None,
+            row_bytes=model_state.tier_row_bytes if tier_scores is not None else None,
+            max_migration_bytes=config.tier_max_migration_bytes
+            if tier_scores is not None
+            else None,
         )
         return torch.from_numpy(ordered)
 
@@ -999,6 +1067,17 @@ class EplbState:
                         )
                     # A blocking read here would wait for the queued forward.
                     tokens = torch.stack([avg_tokens_tensor, max_tokens_tensor])
+                    if eplb_model_state.tier_history is not None:
+                        tokens = torch.cat(
+                            [
+                                tokens.double(),
+                                eplb_model_state.tier_history.access_counts.sum(
+                                    dim=0
+                                ).double(),
+                            ]
+                        )
+                        migrated = eplb_model_state.tier_migrated_bytes
+                        rearrangement_status += f", migrated_payload_bytes={migrated}"
                     stats.append(
                         (
                             eplb_model_state.model_name,
@@ -1016,6 +1095,11 @@ class EplbState:
         if not is_dummy:
             should_record = self._should_record_current_step(log_stats=log_stats)
             for eplb_model_state in self.model_states.values():
+                if eplb_model_state.tier_history is not None:
+                    eplb_model_state.tier_history.observe(
+                        eplb_model_state.expert_load_pass,
+                        eplb_model_state.physical_to_logical_map,
+                    )
                 if should_record:
                     eplb_model_state.expert_load_window[
                         self.expert_load_window_step
@@ -1116,7 +1200,8 @@ class EplbState:
                 break
             pending.popleft()
             for model_name, rearrangement_status, tokens in stats:
-                avg_tokens, max_tokens = tokens.tolist()
+                values = tokens.tolist()
+                avg_tokens, max_tokens = values[:2]
                 balancedness = avg_tokens / max_tokens if max_tokens > 0 else 0.0
                 logger.info(
                     "EPLB step: %d for model %s: avg_tokens=%.2f, "
@@ -1128,6 +1213,17 @@ class EplbState:
                     balancedness,
                     rearrangement_status,
                 )
+                if len(values) > 2:
+                    fast, total, unique_fast, unique_total = values[2:]
+                    logger.info(
+                        "EPLB tier accesses for %s (cumulative): "
+                        "fast_routes=%.0f/%.0f, fast_distinct=%.0f/%.0f",
+                        model_name,
+                        fast,
+                        total,
+                        unique_fast,
+                        unique_total,
+                    )
 
     def _should_record_current_step(self, log_stats: bool = False) -> bool:
         """Return whether expert-load recording should be enabled this step.
@@ -1136,6 +1232,8 @@ class EplbState:
         1) The next rearrangement step, so the sliding window is ready.
         2) The next balancedness logging step, when log_stats is enabled.
         """
+        if any(s.tier_history is not None for s in self.model_states.values()):
+            return True
         steps_remaining = (
             self.expert_rearrangement_step_interval - self.expert_rearrangement_step
         )
@@ -1238,6 +1336,10 @@ class EplbState:
         phased = self.policy.needs_prefill_load and not use_last_expert_load
         prefill_expert_load_windows = []
         for eplb_model_state in self.model_states.values():
+            history = eplb_model_state.tier_history
+            eplb_model_state.tier_scores = (
+                history.scores() if history is not None else None
+            )
             if use_last_expert_load:
                 # Distribute rank 0's saved counts through the existing all-reduce.
                 saved_load = eplb_model_state.last_expert_load
@@ -1334,17 +1436,16 @@ class EplbState:
                         prefill_expert_load_windows[i].cpu() if phased else None
                     )
                     old_physical_to_logical_map = (
-                        eplb_model_state.physical_to_logical_map.cpu()
+                        eplb_model_state.physical_to_logical_map.to("cpu", copy=True)
                     )
-                new_physical_to_logical_map = self.policy.rebalance_experts(
+                    scores = eplb_model_state.tier_scores
+                    tier_scores = scores.cpu() if scores is not None else None
+                new_physical_to_logical_map = self.plan_placement(
+                    eplb_model_state,
                     _planning_stats(load_window_cpu, topology, prefill_cpu),
                     old_physical_to_logical_map,
-                )
-                new_physical_to_logical_map = self.order_tiers(
-                    eplb_model_state,
-                    new_physical_to_logical_map,
-                    load_window_cpu,
-                    num_gpus,
+                    self.policy,
+                    tier_scores,
                 )
 
                 skip_rearrange = not is_profile and torch.equal(
@@ -1394,6 +1495,17 @@ class EplbState:
                         eplb_model_state._commit_eplb_maps(
                             new_physical_to_logical_map=new_physical_to_logical_map,
                         )
+                        if eplb_model_state.tier_row_bytes is not None:
+                            changed = (
+                                (
+                                    old_physical_to_logical_map
+                                    != new_physical_to_logical_map
+                                )
+                                .sum(dim=1)
+                                .tolist()
+                            )
+                            for layer, slots in enumerate(changed):
+                                eplb_model_state.record_tier_migration(layer, slots)
 
                 if is_main_rank:
                     assert start_event is not None

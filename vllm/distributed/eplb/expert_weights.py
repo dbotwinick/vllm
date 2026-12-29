@@ -94,8 +94,13 @@ class TieredExpertWeight:
 ExpertWeight: TypeAlias = torch.Tensor | TieredExpertWeight
 
 
-def new_expert_buffer(weight: ExpertWeight) -> torch.Tensor:
-    """A device buffer with one row per slot of `weight`."""
+def new_expert_buffer(
+    weight: ExpertWeight, max_rows: int | None = None
+) -> torch.Tensor:
+    """Allocate full transfer storage or a compact buffer for local swaps."""
+    if max_rows is not None:
+        shape = (min(weight.shape[0], max_rows), *weight.shape[1:])
+        return torch.empty(shape, dtype=weight.dtype, device=weight.device)
     if isinstance(weight, torch.Tensor):
         return torch.empty_like(weight)
     return torch.empty(weight.shape, dtype=weight.dtype, device=weight.device)
@@ -122,6 +127,10 @@ def order_slots_by_tier(
     fast_slots: Sequence[int | None],
     num_ranks: int,
     hysteresis: float,
+    *,
+    max_changed_per_rank: int | None = None,
+    row_bytes: Sequence[int] | None = None,
+    max_migration_bytes: int | None = None,
 ) -> np.ndarray:
     """Keep the most-loaded experts of each rank in its fast slots.
 
@@ -137,11 +146,22 @@ def order_slots_by_tier(
         fast_slots: per layer, fast slots per rank, or None (no tiers).
         num_ranks: EP ranks; each owns `num_physical // num_ranks` slots.
         hysteresis: >= 1.
+        max_changed_per_rank: Changed slots allowed per layer and rank.
+        row_bytes: Bytes in one expert including scales, by layer.
+        max_migration_bytes: Model-wide limit on promoted and demoted bytes.
 
     Returns:
         The new [layers, num_physical] map.
 
     """
+    if max_migration_bytes is not None and (
+        num_ranks != 1
+        or row_bytes is None
+        or len(row_bytes) != len(phy2log)
+        or any(n <= 0 for n in row_bytes)
+    ):
+        raise ValueError("Byte limits need one rank and a row size for each layer")
+    candidates = []
     out = phy2log.copy()
     num_layers, num_physical = phy2log.shape
     per_rank = num_physical // num_ranks
@@ -160,9 +180,26 @@ def order_slots_by_tier(
             slow_idx = np.arange(base + fast, base + per_rank)
             hot = slow_idx[np.argsort(-slot_load[slow_idx], kind="stable")]
             cold = fast_idx[np.argsort(slot_load[fast_idx], kind="stable")]
-            for s, f in zip(hot, cold):
+            for swap, (s, f) in enumerate(zip(hot, cold)):
+                if (
+                    max_changed_per_rank is not None
+                    and 2 * (swap + 1) > max_changed_per_rank
+                ):
+                    break
                 if slot_load[s] <= hysteresis * max(slot_load[f], 0.0):
                     break
-                row[s], row[f] = row[f], row[s]
-                slot_load[s], slot_load[f] = slot_load[f], slot_load[s]
+                if max_migration_bytes is None:
+                    row[s], row[f] = row[f], row[s]
+                else:
+                    assert row_bytes is not None
+                    cost = 2 * row_bytes[layer]
+                    gain = slot_load[s] - slot_load[f]
+                    candidates.append((gain / cost, layer, s, f, cost))
+    if max_migration_bytes is not None:
+        # Each pair is disjoint. Stable ties retain layer and slot order.
+        candidates.sort(key=lambda item: -item[0])
+        for _, layer, s, f, cost in candidates:
+            if cost <= max_migration_bytes:
+                out[layer, s], out[layer, f] = out[layer, f], out[layer, s]
+                max_migration_bytes -= cost
     return out

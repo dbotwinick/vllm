@@ -3730,6 +3730,17 @@ def test_draft_without_draft_eplb_count_drops_initial_placement(
     assert target_parallel_config.eplb_config.initial_placement == plan
 
 
+def test_eplb_lfru_requires_rebalancing():
+    with pytest.raises(ValueError, match="rebalance=True"):
+        EPLBConfig(rebalance=False, tier_policy="lfru")
+    with pytest.raises(ValueError, match="at least two slots"):
+        EPLBConfig(max_moves_per_rank=1, tier_policy="lfru")
+    with pytest.raises(ValueError, match="state_path"):
+        EPLBConfig(state_path="test.json", tier_policy="lfru")
+    with pytest.raises(ValueError, match="single-rank placement"):
+        EPLBConfig(policy="lpt_2d", tier_policy="lfru")
+
+
 def test_initial_placement_rejects_other_placement_strategy(
     monkeypatch: pytest.MonkeyPatch,
 ):
