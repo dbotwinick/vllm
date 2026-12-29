@@ -431,6 +431,19 @@ vllm serve <native-FP4-MoE-model> \
   --cpu-offload-per-expert --cpu-offload-gb 60
 ```
 
+#### Staging the host-backed bytes
+
+With CUDA tiers and UVA staging enabled, the staging views alias the HBM
+prefix. Only the physical host-backed suffix needs a copy. Page rounding
+can leave a partial row in HBM. Matching layers share one staging buffer
+per weight layout, or two with prefetch. Ordinary UVA weights retain
+full-tensor staging.
+
+To enable this path for large prefill chunks, append
+`--cpu-offload-stage-min-tokens auto --max-cudagraph-capture-size 512 --cpu-offload-stage-prefetch`
+to the serving command. The automatic threshold starts above the largest
+captured graph. The extra device buffers consume part of the HBM budget.
+
 #### Frequency and recency on one CUDA GPU
 
 Use `tier_policy="lfru"` with the default rank policy, one rank, no redundant
