@@ -147,12 +147,17 @@ class CudaExpertTiers(ExpertSlotTiers):
         if num_slow == 0:
             self.hbm_bytes = row_bytes * self.num_slots
             return
+        device = params[0].device
+        if device.type != "cuda" or any(p.device != device for p in params):
+            raise ValueError("CUDA tiers require weights on the same CUDA device")
+        assert device.index is not None
+        # VMM cannot reuse cached PyTorch blocks from earlier layers.
+        torch.accelerator.synchronize(device)
+        torch.accelerator.empty_cache()
         host_bytes = hbm_bytes = 0
         for name, param in zip(names, params):
-            if param.device.type != "cuda" or param.device.index is None:
-                raise ValueError("CUDA tiers require weights on a CUDA device")
             allocation = MixedExpertAllocation(
-                tuple(param.shape), param.dtype, self.num_fast, param.device.index
+                tuple(param.shape), param.dtype, self.num_fast, device.index
             )
             data = allocation.tensor()
             data.copy_(param.data)
@@ -207,6 +212,22 @@ class CudaExpertTiers(ExpertSlotTiers):
         ]
 
 
+def _num_moe_layers(hf: Any) -> int:
+    ffn_layer_types = getattr(hf, "ffn_layer_types", None)
+    if ffn_layer_types is not None:
+        count = sum(layer_type == "moe" for layer_type in ffn_layer_types)
+        if count > 0:
+            return count
+    pattern = getattr(hf, "hybrid_layer_pattern", None) or getattr(
+        hf, "hybrid_override_pattern", None
+    )
+    if isinstance(pattern, str) and "E" in pattern:
+        return pattern.count("E")
+    if getattr(hf, "moe_layer_freq", 1) != 1:
+        raise ValueError("CUDA expert tiers require consecutive MoE decoder layers")
+    return hf.num_hidden_layers - getattr(hf, "first_k_dense_replace", 0)
+
+
 def maybe_tier(
     layer_name: str,
     moe_config: Any,
@@ -235,9 +256,7 @@ def maybe_tier(
         raise ValueError("CUDA expert tiers currently require a single GPU")
     if expert_map_manager.num_fused_shared_experts:
         raise ValueError("CUDA expert tiers do not support fused shared expert slots")
-    num_layers = hf.num_hidden_layers - getattr(hf, "first_k_dense_replace", 0)
-    if getattr(hf, "moe_layer_freq", 1) != 1:
-        raise ValueError("CUDA expert tiers require consecutive MoE decoder layers")
+    num_layers = _num_moe_layers(hf)
     return CudaExpertTiers(
         moe_config.num_local_experts,
         int(offload_config.uva.cpu_offload_gb * 2**30) // num_layers,
